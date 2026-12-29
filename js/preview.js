@@ -31,6 +31,9 @@ function seed(){
 function load(){try{return JSON.parse(sessionStorage.getItem(key))||seed()}catch{return seed()}}
 let db=load();
 function save(){sessionStorage.setItem(key,JSON.stringify(db))}
+function notify(recipient,title,message,row,category='SERVICE_REQUEST'){
+ db.notifications.unshift({id:id(),lco_id:'lco1',customer_id:recipient==='CUSTOMER'?row.customer_id:null,technician_id:recipient==='TECHNICIAN'?row.assigned_technician_id:null,recipient_role:recipient,title,message,category,type:'INFO',is_read:false,created_at:now()});
+}
 function scope(table){
  const rows=db[table]||[];
  if(role==='CUSTOMER'&&['customer_bills','customer_payments','customer_subscriptions','service_requests'].includes(table))return rows.filter(x=>x.customer_id==='c0');
@@ -67,12 +70,24 @@ function from(table){
      x.bill_number||='INV-'+ref;x.paid_amount=0;x.status=x.due_date<date()?'OVERDUE':'PENDING';
     }
    }
+   if(table==='service_requests')pending.forEach(x=>notify('LCO_ADMIN','New request',x.request_id+' · '+x.subject,x));
    db[table].push(...pending);rows=pending;
   }
   if(op==='update'){
    if(!rows.length)return fail('No matching record. Refresh and try again.');
    if(table==='service_requests'&&role==='TECHNICIAN'&&payload.status&&rows.some(r=>!['OPEN:IN_PROGRESS','IN_PROGRESS:RESOLVED'].includes(r.status+':'+payload.status)&&r.status!==payload.status))return fail('Refresh the ticket before changing its status.');
-   rows.forEach(r=>Object.assign(r,payload,{updated_at:now()}));
+   rows.forEach(r=>{
+    const before=r.status,assigned=r.assigned_technician_id;
+    Object.assign(r,payload,{updated_at:now()});
+    if(table==='service_requests'){
+     if(r.assigned_technician_id&&r.assigned_technician_id!==assigned)notify('TECHNICIAN','New assignment',r.request_id+' · '+r.subject,r);
+     if(before!==r.status){
+      const msg=r.request_id+' · '+r.status.replace('_',' ');
+      notify('CUSTOMER','Service update',msg,r);
+      if(role==='TECHNICIAN')notify('LCO_ADMIN','Technician update',msg,r);
+     }
+    }
+   });
   }
   if(op)save();
   const result=rows.slice(0,limit).map(join);
@@ -93,7 +108,9 @@ async function rpc(name,args={}){
   const payment_number='PAY-'+(1000+db.customer_payments.length);
   db.customer_payments.push({id:id(),bill_id:bill.id,customer_id:bill.customer_id,lco_id:bill.lco_id,payment_number,amount,payment_date:now(),created_at:now(),payment_method:args.p_payment_method,transaction_reference:ref});
   bill.paid_amount=(Math.round(bill.paid_amount*100)+paise)/100;
-  bill.status=paise===balance?'PAID':bill.due_date<date()?'OVERDUE':'PENDING';save();return ok({ok:true,payment_number});
+  bill.status=paise===balance?'PAID':bill.due_date<date()?'OVERDUE':'PENDING';
+  notify('CUSTOMER','Payment recorded','₹'+amount.toFixed(2)+' · '+payment_number,bill,'PAYMENT');
+  save();return ok({ok:true,payment_number});
  }
  if(name==='get_lco_analytics_overview'){
   const sum=k=>bills.reduce((n,b)=>n+Number(b[k]),0);
@@ -106,7 +123,22 @@ async function rpc(name,args={}){
   if(!row||role!=='SUPER_ADMIN')return fail('Review is no longer pending.');
   row.status=args.p_decision;row.reviewed_at=now();save();return ok({ok:true});
  }
- if(name==='get_super_admin_lco_directory')return ok(db.lco_applications.filter(x=>x.status==='APPROVED'));
+ if(name==='get_super_admin_platform_overview'){
+  const tally=(rows,status)=>rows.filter(r=>r.status===status).length;
+  const apps=db.lco_applications,requests=db.service_requests;
+  return ok({total_lco_applications:apps.length,total_approved_lcos:tally(apps,'APPROVED'),active_lcos:apps.filter(x=>x.status==='APPROVED'&&x.user_id).length,
+   suspended_lcos:tally(apps,'SUSPENDED'),pending_lco_applications:tally(apps,'PENDING'),rejected_lco_applications:tally(apps,'REJECTED'),
+   total_customers:customers.length,active_customers:customers.filter(x=>x.service_status==='ACTIVE').length,
+   total_technicians:db.technicians.length,active_technicians:tally(db.technicians,'ACTIVE'),total_service_requests:requests.length,
+   open_service_requests:tally(requests,'OPEN')+tally(requests,'IN_PROGRESS'),
+   total_billed_amount:bills.filter(b=>b.status!=='CANCELLED').reduce((a,b)=>a+Number(b.amount),0),
+   total_collected_amount:db.customer_payments.reduce((a,p)=>a+Number(p.amount),0)});
+ }
+ if(name==='get_super_admin_lco_directory'){
+  const data=db.lco_applications.filter(x=>x.status==='APPROVED').map(a=>({...a,account_status:a.user_id?'ACTIVE':'PENDING',total_customers:a.user_id?customers.length:0}));
+  return ok({data,pagination:{total_records:data.length}});
+ }
+ if(name==='get_super_admin_user_directory')return ok({data:db.profiles.map(x=>({...x,user_id:x.id,full_name:x.role.replace('_',' ')})),pagination:{total_records:db.profiles.length}});
  if(name==='get_application_status')return ok(db.lco_applications.find(x=>x.application_id===args.p_application_id)||null);
  if(name.endsWith('_report')){
   const table={get_lco_customer_report:'customers',get_lco_billing_report:'customer_bills',get_lco_payment_report:'customer_payments',get_lco_service_request_report:'service_requests',get_lco_technician_report:'technicians'}[name];

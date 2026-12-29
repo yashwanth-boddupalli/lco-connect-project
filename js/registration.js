@@ -860,7 +860,7 @@
         }
       }
 
-      if (supabase && typeof applicationId !== 'undefined' && applicationId) {
+      if (supabase && appUUID && typeof applicationId !== 'undefined' && applicationId) {
         try {
           await supabase.rpc('withdraw_application', { p_application_id: applicationId });
         } catch (cleanupError) {

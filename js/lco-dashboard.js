@@ -2797,6 +2797,7 @@
 
       if (payErr) throw payErr;
       allPayments = payments || [];
+      renderCollectionSummary();
 
       // 3. Render stats & tables
       renderBillingStats();
@@ -2981,6 +2982,36 @@
     }
   }
 
+  function renderCollectionSummary() {
+    const actions = document.querySelector('.lco-quick-actions');
+    if (!actions) return;
+    let el = document.getElementById('collectionOverview');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'collectionOverview';
+      actions.before(el);
+      el.addEventListener('click', function (event) {
+        const button = event.target.closest('button[data-bills]');
+        if (!button) return;
+        switchView('billing');
+        const label = button.dataset.bills;
+        const filter = document.querySelector('[data-bill-filter="' + (label === 'all' ? 'all' : 'OVERDUE') + '"]');
+        if (filter) filter.click();
+      });
+    }
+    const bills = allBills.filter(b => b.status !== 'CANCELLED');
+    const paisa = n => Math.round(Number(n || 0) * 100);
+    const total = bills.reduce((sum,b) => sum + paisa(b.amount), 0);
+    const paid = bills.reduce((sum,b) => sum + paisa(b.paid_amount), 0);
+    const late = bills.filter(b => b.status === 'OVERDUE');
+    const amount = late.reduce((sum,b) => sum + paisa(b.amount) - paisa(b.paid_amount), 0);
+    const cash = v => (v/100).toLocaleString('en-IN',{style:'currency',currency:'INR',minimumFractionDigits:0,maximumFractionDigits:2});
+    const share = total ? Math.min(100, Math.round(paid/total*100)) : 0;
+    el.innerHTML = '<button data-bills="all"><span>Collections · All bills</span><strong>'+cash(paid)+'</strong><small>'+share+'% of '+cash(total)+' billed</small><progress value="'+share+'" max="100"></progress></button>'+
+      '<button data-bills="all"><span>Outstanding</span><strong>'+cash(total-paid)+'</strong><small>Review balances →</small></button>'+
+      '<button data-bills="overdue"><span>Overdue</span><strong>'+cash(amount)+'</strong><small>'+late.length+' late '+(late.length===1?'bill':'bills')+' →</small></button>';
+  }
+
   function setupGenerateBillModal() {
     var modal = document.getElementById('generateBillModal');
     var form = document.getElementById('generateBillForm');
@@ -3021,6 +3052,17 @@
       }
 
       var confirmBtn = document.getElementById('genBillConfirmBtn');
+      if (confirmBtn.disabled) return;
+      if (pStart > pEnd || dueDate < pStart || !Number.isFinite(amount) || Math.abs(amount*100-Math.round(amount*100))>1e-6) {
+        showToast('Check invoice dates and enter an amount with up to two decimal places.', 'error');
+        return;
+      }
+      if (allBills.some(b => b.customer_id === custId && b.status !== 'CANCELLED' &&
+          String(b.plan_name).trim().toLowerCase() === planName.toLowerCase() &&
+          b.billing_period_start <= pEnd && pStart <= b.billing_period_end)) {
+        showToast('An existing bill for this plan covers part of this period.', 'error');
+        return;
+      }
       confirmBtn.disabled = true;
       confirmBtn.innerHTML = '<span class="lco-spinner"></span> Generating…';
 
@@ -3147,6 +3189,13 @@
       }
 
       var confirmBtn = document.getElementById('recPayConfirmBtn');
+      if (confirmBtn.disabled) return;
+      if (!Number.isFinite(amount) || Math.abs(amount*100-Math.round(amount*100))>1e-6) {
+        showToast('Enter a valid amount with up to two decimal places.', 'error'); return;
+      }
+      if (ref && allPayments.some(p => p.transaction_reference && p.transaction_reference.trim().toLowerCase() === ref.toLowerCase())) {
+        showToast('This transaction reference is already recorded.', 'error'); return;
+      }
       confirmBtn.disabled = true;
       confirmBtn.innerHTML = '<span class="lco-spinner"></span> Recording…';
 
