@@ -18,6 +18,7 @@
   <!-- Styles -->
   <link rel="stylesheet" href="../css/style.css">
   <link rel="stylesheet" href="../css/registration.css">
+  <link rel="stylesheet" href="../css/workspace.css">
 </head>
 
 <body class="status-page">
@@ -106,7 +107,8 @@
   </footer>
 
   <!-- Supabase CDN -->
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="../js/preview.js"></script>
+  <script src="../js/workspace.js"></script>
 
   <script>
     // Real status lookup: the Application ID comes from the URL (or the
@@ -115,8 +117,8 @@
     (function () {
       'use strict';
 
-      var SUPABASE_URL = 'https://qlidbycuvuurnalbvfcc.supabase.co';
-      var SUPABASE_ANON_KEY = 'sb_publishable_LpSmIK-o-DO1_-fKIQ7yWg_VYbVddGC';
+
+
 
       var STATUS_LABELS = {
         PENDING: 'PENDING VERIFICATION',
@@ -204,9 +206,7 @@
 
       var sb = null;
       try {
-        if (window.supabase && window.supabase.createClient) {
-          sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
-        }
+        sb = window.LCOEnvironment.client;
       } catch (e) { /* handled as a lookup failure below */ }
 
       function normaliseId(value) {
