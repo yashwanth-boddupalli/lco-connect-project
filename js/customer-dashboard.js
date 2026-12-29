@@ -839,7 +839,7 @@
     }
 
     tbody.innerHTML = billingHistory.map(function (b) {
-      var payCell = isBillUnpaid(b)
+      var payCell = window.LCOEnvironment.checkout && isBillUnpaid(b)
         ? '<button class="cust-plan-btn pay-bill-btn" data-bill-id="' + b.id + '" style="width:auto; padding:6px 16px; font-size:13px;">Pay</button>'
         : '—';
       return '<tr>' +
@@ -891,6 +891,7 @@
     var payBtn = document.getElementById('custPayNowBtn');
     if (!payBtn) return;
 
+    if (!window.LCOEnvironment.checkout) { payBtn.disabled=true; payBtn.textContent='Online payments unavailable'; return; }
     payBtn.addEventListener('click', function () { handlePayNow(); });
   }
 
@@ -934,6 +935,7 @@
   // return_url back to this page with ?order_id=; if it matches the
   // payment stashed before checkout, verify it once and clean up.
   async function checkPaymentReturn() {
+    if (!window.LCOEnvironment.checkout) return;
     try {
       var params = new URLSearchParams(window.location.search);
       var orderId = params.get('order_id');
@@ -955,6 +957,7 @@
   }
 
   async function handlePayNow(targetBill) {
+    if (!window.LCOEnvironment.checkout) return showToast('Online payments are off. No charge was made.', 'info');
     var bill = (targetBill && targetBill.id) ? targetBill : activeBill;
     if (!bill) {
       showToast('No outstanding bill to pay.', 'warning');

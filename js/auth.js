@@ -8,14 +8,10 @@ var LCOAuth = (function () {
   'use strict';
 
   /* ── Supabase config ── */
-  var SUPABASE_URL = 'https://qlidbycuvuurnalbvfcc.supabase.co';
-  var SUPABASE_ANON_KEY = 'sb_publishable_LpSmIK-o-DO1_-fKIQ7yWg_VYbVddGC';
   var sb = null;
 
   try {
-    if (window.supabase && window.supabase.createClient) {
-      sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
-    }
+    sb = window.LCOEnvironment.client;
   } catch (e) {
     console.error('Supabase init failed:', e);
   }

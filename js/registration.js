@@ -11,15 +11,10 @@
      SUPABASE INITIALIZATION
      ══════════════════════════════════════════════ */
 
-  var SUPABASE_URL = 'https://qlidbycuvuurnalbvfcc.supabase.co';
-  var SUPABASE_ANON_KEY = 'sb_publishable_LpSmIK-o-DO1_-fKIQ7yWg_VYbVddGC';
-
   var supabase = null;
 
   try {
-    if (window.supabase && window.supabase.createClient) {
-      supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
-    }
+    supabase = window.LCOEnvironment.client;
   } catch (e) {
     console.error('Supabase initialization failed:', e);
   }
@@ -75,7 +70,7 @@
     populateStateDropdowns();
     setupNavigationButtons();
     setupServiceCheckboxes();
-    setupFileUploads();
+    if (!window.LCOEnvironment.demo) setupFileUploads();
     setupEditButtons();
     setupFormSubmit();
     setupInputListeners();
@@ -370,6 +365,7 @@
 
   /* ── Step 4: Documents ── */
   function validateStep4() {
+    if (window.LCOEnvironment.demo) return true;
     var valid = true;
     var requiredDocs = ['business_proof', 'identity_proof'];
 
@@ -598,6 +594,7 @@
 
     // Documents
     var docsContainer = document.getElementById('reviewDocuments');
+    if(window.LCOEnvironment.demo){docsContainer.textContent='Sample documents only. No files have been uploaded.';return;}
     var docsHtml = '';
     var docLabels = {
       business_proof: 'Business Proof / Registration Certificate',
@@ -643,6 +640,13 @@
 
   async function handleSubmit() {
     var submitBtn = document.getElementById('submitBtn');
+    if (submitBtn.disabled) return;
+    if (window.LCOEnvironment.demo) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Walkthrough complete';
+      showToast('Preview complete. No application was sent.', 'success');
+      return;
+    }
 
     // Re-validate all steps (1-4)
     for (var s = 1; s <= 4; s++) {
