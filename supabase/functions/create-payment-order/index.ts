@@ -8,6 +8,13 @@ const corsHeaders = {
 const CASHFREE_API_BASE = 'https://sandbox.cashfree.com/pg'; // TEST MODE — sandbox endpoint; switch together with production keys
 
 Deno.serve(async (request) => {
+  // Fail closed. Only a local Supabase stack with explicit sandbox opt-in may write.
+  const endpoint = Deno.env.get('SUPABASE_URL') || '';
+  if (request.method !== 'OPTIONS' && (
+    Deno.env.get('LCO_SANDBOX_ENABLED') !== 'true' ||
+    !/^http:\/\/(?:kong|127\.0\.0\.1|localhost):(?:8000|54321)$/.test(endpoint)
+  )) return new Response('Payment processing disabled in preview', {status: 503});
+
   if (request.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
 
   const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
