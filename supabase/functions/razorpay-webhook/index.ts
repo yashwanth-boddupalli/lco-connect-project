@@ -23,6 +23,8 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
  */
 
 Deno.serve(async (request) => {
+  if (request.method !== 'OPTIONS') return new Response('Gateway disabled in preview', {status: 503});
+
   // Webhooks are POST only
   if (request.method === 'OPTIONS') {
     return new Response('ok', {
