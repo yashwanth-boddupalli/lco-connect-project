@@ -14,6 +14,13 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 const CASHFREE_API_BASE = 'https://sandbox.cashfree.com/pg'; // TEST MODE — sandbox endpoint; switch together with production keys
 
 Deno.serve(async (request) => {
+  // Fail closed. Only a local Supabase stack with explicit sandbox opt-in may write.
+  const endpoint = Deno.env.get('SUPABASE_URL') || '';
+  if (request.method !== 'OPTIONS' && (
+    Deno.env.get('LCO_SANDBOX_ENABLED') !== 'true' ||
+    !/^http:\/\/(?:kong|127\.0\.0\.1|localhost):(?:8000|54321)$/.test(endpoint)
+  )) return new Response('Payment processing disabled in preview', {status: 503});
+
   if (request.method === 'OPTIONS') {
     return new Response('ok', {
       headers: {
@@ -97,19 +104,6 @@ Deno.serve(async (request) => {
     // ── 4. Supabase Admin Client ──
     const admin = createClient(url, serviceRoleKey, { auth: { persistSession: false } });
 
-    // ── 5. Idempotency Check: check if payment already recorded ──
-    const { data: existingPayment } = await admin
-      .from('customer_payments')
-      .select('id, payment_number')
-      .or(`gateway_order_id.eq.${orderId},gateway_payment_id.eq.${cfPaymentId}`)
-      .maybeSingle();
-
-    if (existingPayment) {
-      console.log(`cashfree-webhook: payment ${cfPaymentId} already processed as ${existingPayment.payment_number}`);
-      return reply({ ok: true, message: 'Payment already processed (idempotent).', duplicate: true });
-    }
-
-    // ── 6. Identify Associated Bill ──
     let billId = orderObj.order_tags?.bill_id;
 
     // Fallback: If bill_id is not in order_tags, attempt to query Cashfree API for order details
@@ -154,109 +148,21 @@ Deno.serve(async (request) => {
       return reply({ error: 'Associated bill not found.' }, 404);
     }
 
-    if (bill.status === 'PAID') {
-      console.log(`cashfree-webhook: bill ${bill.bill_number} is already fully PAID.`);
-      return reply({ ok: true, message: 'Bill is already fully paid.' });
+    if (paymentObj.payment_currency !== 'INR' || !Number.isFinite(paidAmountRupees) ||
+        Number(paymentObj.payment_amount) !== Number(orderObj.order_amount) ||
+        (orderObj.order_tags?.customer_id && orderObj.order_tags.customer_id !== bill.customer_id) ||
+        (orderObj.order_tags?.lco_id && orderObj.order_tags.lco_id !== bill.lco_id)) {
+      return reply({error:'Payment and bill do not match.'},400);
     }
 
-    if (bill.status === 'CANCELLED') {
-      console.error(`cashfree-webhook: bill ${bill.bill_number} is CANCELLED.`);
-      return reply({ error: 'Bill is cancelled.' }, 409);
-    }
-
-    // ── 8. Calculate Effective Amount ──
-    const outstandingAmount = Number(bill.amount) - Number(bill.paid_amount);
-    if (paidAmountRupees > outstandingAmount) {
-      console.warn(`cashfree-webhook: payment ₹${paidAmountRupees} exceeds outstanding ₹${outstandingAmount} for bill ${bill.bill_number} — capping at outstanding`);
-    }
-    const effectivePayment = Math.min(paidAmountRupees, outstandingAmount);
-
-    // ── 9. Generate Payment Number ──
-    const { data: payNumResult } = await admin.rpc('generate_payment_number');
-    const paymentNumber = payNumResult || `PAY-${new Date().getFullYear()}-CFWH`;
-
-    // ── 10. Insert Payment Record into customer_payments ──
-    const { error: insertError } = await admin
-      .from('customer_payments')
-      .insert({
-        payment_number: paymentNumber,
-        lco_id: bill.lco_id,
-        customer_id: bill.customer_id,
-        bill_id: bill.id,
-        amount: effectivePayment,
-        payment_method: 'ONLINE',
-        payment_date: new Date().toISOString(),
-        transaction_reference: cfPaymentId,
-        gateway: 'cashfree',
-        gateway_order_id: orderId,
-        gateway_payment_id: cfPaymentId,
-        gateway_signature: receivedSignature,
-      });
-
-    if (insertError) {
-      if (insertError.code === '23505') {
-        console.log('cashfree-webhook: duplicate insert prevented by unique constraint.');
-        return reply({ ok: true, message: 'Payment already recorded.', duplicate: true });
-      }
-
-      console.error('cashfree-webhook: insert error:', insertError);
-      return reply({ error: 'Failed to record payment.' }, 500);
-    }
-
-    // ── 11. Update Bill paid_amount and status ──
-    const newPaidAmount = Number(bill.paid_amount) + effectivePayment;
-    const newStatus = newPaidAmount >= Number(bill.amount) ? 'PAID' : 'PENDING';
-
-    const { error: updateError } = await admin
-      .from('customer_bills')
-      .update({
-        paid_amount: Math.min(newPaidAmount, Number(bill.amount)),
-        status: newStatus,
-      })
-      .eq('id', bill.id);
-
-    if (updateError) {
-      console.error('cashfree-webhook: bill update error:', updateError);
-    }
-
-    // ── 12. Create Dual Notifications (CUSTOMER + LCO_ADMIN) ──
-    try {
-      const custObj = (bill as any).customers || {};
-      const custName = custObj.full_name || 'Customer';
-      const custCode = custObj.customer_id || 'ID';
-
-      await admin.from('notifications').insert([
-        {
-          lco_id: bill.lco_id,
-          customer_id: bill.customer_id,
-          technician_id: null,
-          recipient_role: 'CUSTOMER',
-          title: 'Payment Received',
-          message: `Payment of ₹${effectivePayment.toFixed(2)} received for bill ${bill.bill_number} via Cashfree. Payment #: ${paymentNumber}. Bill status: ${newStatus}.`,
-          type: 'SUCCESS',
-        },
-        {
-          lco_id: bill.lco_id,
-          customer_id: null,
-          technician_id: null,
-          recipient_role: 'LCO_ADMIN',
-          title: 'Payment Received',
-          message: `Payment of ₹${effectivePayment.toFixed(2)} received from customer ${custName} (${custCode}) for bill ${bill.bill_number} via Cashfree Webhook. Payment #: ${paymentNumber}`,
-          type: 'SUCCESS',
-        },
-      ]);
-    } catch (notifErr) {
-      console.error('cashfree-webhook: notification failed:', notifErr);
-    }
-
-    console.log(`cashfree-webhook: processed payment ${cfPaymentId} → ${paymentNumber} for bill ${bill.bill_number}`);
-
-    return reply({
-      ok: true,
-      message: 'Cashfree webhook processed successfully.',
-      payment_number: paymentNumber,
-      bill_status: newStatus,
+    const {data: settlement, error: settlementError} = await admin.rpc('settle_cashfree_bill', {
+      p_bill: bill.id, p_customer: bill.customer_id, p_lco: bill.lco_id,
+      p_order: orderId, p_receipt: cfPaymentId, p_amount: paidAmountRupees, p_actor: null
     });
+    if (settlementError || !settlement?.ok) {
+      return reply({error:'Payment needs reconciliation. Check your receipt before retrying.'}, 409);
+    }
+    return reply(settlement);
 
   } catch (error) {
     console.error('cashfree-webhook error:', error instanceof Error ? error.message : error);
