@@ -1,4 +1,4 @@
-project_id = "qlidbycuvuurnalbvfcc"
+project_id = "lco-connect-local"
 
 [auth]
 site_url = "https://lco-connect-project.vercel.app"
