@@ -8,6 +8,13 @@ const corsHeaders = {
 const CASHFREE_API_BASE = 'https://sandbox.cashfree.com/pg'; // TEST MODE — sandbox endpoint; switch together with production keys
 
 Deno.serve(async (request) => {
+  // Fail closed. Only a local Supabase stack with explicit sandbox opt-in may write.
+  const endpoint = Deno.env.get('SUPABASE_URL') || '';
+  if (request.method !== 'OPTIONS' && (
+    Deno.env.get('LCO_SANDBOX_ENABLED') !== 'true' ||
+    !/^http:\/\/(?:kong|127\.0\.0\.1|localhost):(?:8000|54321)$/.test(endpoint)
+  )) return new Response('Payment processing disabled in preview', {status: 503});
+
   if (request.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
 
   const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
@@ -168,155 +175,27 @@ Deno.serve(async (request) => {
     }
 
     const paidAmountRupees = Number(cfOrder.order_amount);
-    const outstandingAmount = Number(bill.amount) - Number(bill.paid_amount);
-
-    if (paidAmountRupees > outstandingAmount + 0.01) {
-      console.error(`verify-payment: payment amount ₹${paidAmountRupees} exceeds outstanding balance ₹${outstandingAmount}`);
-      return reply({ error: 'Payment amount exceeds outstanding balance.' }, 400);
+    if (!Number.isFinite(paidAmountRupees) || paidAmountRupees <= 0 ||
+        cfOrder.order_currency !== 'INR' || cfOrder.order_id !== orderId || orderTags.lco_id !== bill.lco_id) {
+      return reply({error:'Order and bill do not match.'},400);
     }
+    const paymentsRes = await fetch(`${CASHFREE_API_BASE}/orders/${encodeURIComponent(orderId)}/payments`, {headers:cfHeaders});
+    if (!paymentsRes.ok) return reply({error:'Awaiting payment confirmation.'},502);
+    const payments = await paymentsRes.json();
+    const successful = Array.isArray(payments) && payments.find((payment:any) =>
+      payment.payment_status === 'SUCCESS' && payment.payment_currency === 'INR' &&
+      Number(payment.payment_amount) === paidAmountRupees && payment.cf_payment_id);
+    if (!successful) return reply({error:'No confirmed payment for this amount.'},409);
+    const cfPaymentId = String(successful.cf_payment_id);
 
-    // ── 7. Fetch Cashfree Payment Details to Get Payment ID & Method ──
-    let cfPaymentId = orderId;
-    let paymentMethodStr = 'ONLINE';
-
-    try {
-      const paymentsRes = await fetch(`${CASHFREE_API_BASE}/orders/${encodeURIComponent(orderId)}/payments`, {
-        headers: cfHeaders,
-      });
-
-      if (paymentsRes.ok) {
-        const paymentsList = await paymentsRes.json();
-        if (Array.isArray(paymentsList) && paymentsList.length > 0) {
-          const successPayment = paymentsList.find((p: any) => p.payment_status === 'SUCCESS') || paymentsList[0];
-          if (successPayment.cf_payment_id) {
-            cfPaymentId = String(successPayment.cf_payment_id);
-          }
-          if (successPayment.payment_group) {
-            paymentMethodStr = String(successPayment.payment_group).toUpperCase();
-          }
-        }
-      }
-    } catch (e) {
-      console.error('verify-payment: error fetching payments list:', e);
-    }
-
-    // ── 8. Check for Duplicate Payment (Idempotent) ──
-    const { data: existingPayment } = await admin
-      .from('customer_payments')
-      .select('id, payment_number')
-      .or(`gateway_order_id.eq.${orderId},gateway_payment_id.eq.${cfPaymentId}`)
-      .maybeSingle();
-
-    if (existingPayment) {
-      return reply({
-        ok: true,
-        message: 'Payment already recorded.',
-        payment_number: existingPayment.payment_number,
-        duplicate: true,
-      });
-    }
-
-    // ── 9. Generate Payment Number ──
-    const { data: payNumResult } = await admin.rpc('generate_payment_number');
-    const paymentNumber = payNumResult || `PAY-${new Date().getFullYear()}-CF`;
-
-    // ── 10. Insert Payment Record into customer_payments ──
-    const { data: newPayment, error: insertError } = await admin
-      .from('customer_payments')
-      .insert({
-        payment_number: paymentNumber,
-        lco_id: bill.lco_id,
-        customer_id: customer.id,
-        bill_id: bill.id,
-        amount: paidAmountRupees,
-        payment_method: paymentMethodStr,
-        payment_date: new Date().toISOString(),
-        transaction_reference: cfPaymentId,
-        recorded_by: callerUser.id,
-        gateway: 'cashfree',
-        gateway_order_id: orderId,
-        gateway_payment_id: cfPaymentId,
-        gateway_signature: null,
-      })
-      .select('id, payment_number')
-      .single();
-
-    if (insertError) {
-      if (insertError.code === '23505') {
-        return reply({ ok: true, message: 'Payment already recorded.', duplicate: true });
-      }
-      console.error('verify-payment: insert error:', insertError);
-      return reply({ error: 'Failed to record payment.' }, 500);
-    }
-
-    // ── 11. Update Bill paid_amount and status ──
-    const newPaidAmount = Number(bill.paid_amount) + paidAmountRupees;
-    if (newPaidAmount > Number(bill.amount)) {
-      console.warn(`verify-payment: payment for bill ${bill.id} exceeds bill amount — capping paid_amount at ${bill.amount} (computed ${newPaidAmount})`);
-    }
-    // Bill statuses are only PENDING/PAID/OVERDUE/CANCELLED (no PARTIAL):
-    // a partial payment on a past-due bill stays OVERDUE, else PENDING.
-    let newStatus: string;
-    if (newPaidAmount >= Number(bill.amount)) {
-      newStatus = 'PAID';
-    } else if (bill.due_date && new Date(bill.due_date) < new Date(new Date().toISOString().slice(0, 10))) {
-      newStatus = 'OVERDUE';
-    } else {
-      newStatus = 'PENDING';
-    }
-
-    const { error: updateError } = await admin
-      .from('customer_bills')
-      .update({
-        paid_amount: Math.min(newPaidAmount, Number(bill.amount)),
-        status: newStatus,
-      })
-      .eq('id', bill.id);
-
-    if (updateError) {
-      console.error('verify-payment: bill update error:', updateError);
-      return reply({
-        ok: false,
-        error: 'Payment recorded but the bill could not be updated',
-        payment_number: newPayment?.payment_number || paymentNumber,
-      }, 500);
-    }
-
-    // ── 12. Create Dual Notifications (CUSTOMER + LCO_ADMIN) ──
-    try {
-      await admin.from('notifications').insert([
-        {
-          lco_id: bill.lco_id,
-          customer_id: customer.id,
-          technician_id: null,
-          recipient_role: 'CUSTOMER',
-          title: 'Payment Received',
-          message: `Your payment of ₹${paidAmountRupees.toFixed(2)} for bill ${bill.bill_number} has been verified and recorded successfully via Cashfree. Payment #: ${paymentNumber}`,
-          type: 'SUCCESS',
-          category: 'PAYMENT',
-        },
-        {
-          lco_id: bill.lco_id,
-          customer_id: null,
-          technician_id: null,
-          recipient_role: 'LCO_ADMIN',
-          title: 'Payment Received',
-          message: `Payment of ₹${paidAmountRupees.toFixed(2)} received from customer ${customer.full_name || 'Customer'} (${customer.customer_id || 'ID'}) for bill ${bill.bill_number} via Cashfree. Payment #: ${paymentNumber}`,
-          type: 'SUCCESS',
-          category: 'PAYMENT',
-        },
-      ]);
-    } catch (notifErr) {
-      console.error('verify-payment: notification insert failed:', notifErr);
-    }
-
-    return reply({
-      ok: true,
-      message: 'Payment verified and recorded successfully.',
-      payment_number: newPayment?.payment_number || paymentNumber,
-      bill_status: newStatus,
-      paid_amount: Math.min(newPaidAmount, Number(bill.amount)),
+    const {data: settlement, error: settlementError} = await admin.rpc('settle_cashfree_bill', {
+      p_bill: bill.id, p_customer: bill.customer_id, p_lco: bill.lco_id,
+      p_order: orderId, p_receipt: cfPaymentId, p_amount: paidAmountRupees, p_actor: callerUser.id
     });
+    if (settlementError || !settlement?.ok) {
+      return reply({error:'Payment needs reconciliation. Check your receipt before retrying.'}, 409);
+    }
+    return reply(settlement);
 
   } catch (error) {
     console.error('verify-payment error:', error instanceof Error ? error.message : error);
